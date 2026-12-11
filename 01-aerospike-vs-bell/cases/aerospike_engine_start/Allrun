@@ -1,0 +1,53 @@
+#!/bin/bash
+# Aerospike: the engine turns on at sea level, followed in time.   Usage: ./Allrun [last time step, default 1000]
+# 1. engine off: steady air (first order, then second order). 2. time run, 2 microseconds per step: the chamber pressure rises
+# smoothly from ambient to 4.8 bar during RAMP steps, in pieces of PIECE steps that each continue the previous one, then stays.
+# Keeps one restart file every 10 steps (frame_*.dat) for the movie.
+cd "$(dirname "$0")" && source ../../common.sh && mesh aerospike
+STEPS=${1:-1000}; RAMP=500; PIECE=10; HOLD=50; P0=101400; P1=480000
+rm -f solution_in.dat restart*.dat frame_*.dat history*.csv hist_part*.csv log.SU2 flow*.vtu vol_solution*.vtu surface* progress.txt
+
+steady() {   # second order YES/NO, iterations
+    local r=NO; [ -f restart.dat ] && { mv restart.dat solution_in.dat; r=YES; }
+    sed -e "s/^RESTART_SOL= .*/RESTART_SOL= $r/" -e "s/^MUSCL_FLOW= [A-Z]*/MUSCL_FLOW= $1/" -e "s/^ITER= .*/ITER= $2/" \
+        -e "s/^CONV_FILENAME= .*/CONV_FILENAME= hist_part/" -e "s/chamber_inlet, 293.15, [0-9.]*,/chamber_inlet, 293.15, $P0,/" case.cfg > run.cfg
+    echo "engine off, second order $1, $2 iterations, restart $r"
+    "$SU2" -t "$(nproc)" run.cfg > log.SU2 2>&1 || { echo "engine-off run FAILED"; return 1; }
+}
+steady NO 600 || exit 1
+steady YES 1000 || exit 1
+cp restart.dat engine_off.dat
+cp restart.dat restart_00000.dat; mv restart.dat restart_00001.dat      # the two time levels the time run starts from
+
+piece() {   # first step, steps, pressure, CFL
+    sed -e "s/^RESTART_SOL= .*/RESTART_SOL= YES/" -e "s/^RESTART_ITER= .*/RESTART_ITER= $1/" -e "s/^TIME_DOMAIN= .*/TIME_DOMAIN= YES/" \
+        -e "s/^TIME_MARCHING= .*/TIME_MARCHING= DUAL_TIME_STEPPING-2ND_ORDER/" -e "s/^TIME_ITER= .*/TIME_ITER= $(( $1 + $2 ))/" \
+        -e "s/^ITER= .*/INNER_ITER= 15/" -e "s/^CFL_NUMBER= .*/CFL_NUMBER= $4/" -e "s/^SOLUTION_FILENAME= .*/SOLUTION_FILENAME= restart/" \
+        -e "s/^CONV_FIELD= .*/CONV_FIELD= REL_RMS_DENSITY/" -e "s/^CONV_RESIDUAL_MINVAL= .*/CONV_RESIDUAL_MINVAL= -2/" \
+        -e "s/^OUTPUT_FILES= .*/OUTPUT_FILES= ( RESTART )\nHISTORY_WRT_FREQ_INNER= 0\nCONV_STARTITER= 5/" -e "s/^OUTPUT_WRT_FREQ= .*/OUTPUT_WRT_FREQ= 1/" \
+        -e "s/chamber_inlet, 293.15, [0-9.]*,/chamber_inlet, 293.15, $3,/" case.cfg > run.cfg
+    rm -f hist_part*.csv
+    "$SU2" -t "$(nproc)" run.cfg > log.SU2 2>&1
+}
+n=2
+while [ $n -lt $STEPS ]; do
+    m=$(( n < RAMP ? PIECE : HOLD )); [ $(( n + m )) -gt $STEPS ] && m=$(( STEPS - n ))
+    p=$(awk -v i=$(( n + m )) -v r=$RAMP -v a=$P0 -v b=$P1 'BEGIN { s = i / r; if (s > 1) s = 1; printf "%.1f", a + (b - a) * s * s * (3 - 2 * s) }')
+    cp restart_$(printf %05d $(( n - 1 ))).dat keep1.dat; cp restart_$(printf %05d $(( n - 2 ))).dat keep2.dat
+    if ! piece $n $m $p 20; then
+        echo "step $n: failed with CFL 20, again with CFL 5" | tee -a progress.txt; cp log.SU2 log.SU2.failed_$n
+        cp keep1.dat restart_$(printf %05d $(( n - 1 ))).dat; cp keep2.dat restart_$(printf %05d $(( n - 2 ))).dat
+        piece $n $m $p 5 || { echo "step $n FAILED again"; exit 1; }
+    fi
+    for h in hist_part*.csv; do [ -f history.csv ] && tail -n +2 "$h" >> history.csv || cp "$h" history.csv; done
+    # keep a picture every 20 microseconds (during the hold too) and the last two steps for the next piece
+    for (( k = n; k < n + m; k++ )); do
+        f=restart_$(printf %05d $k).dat
+        [ $(( (k + 1) % 10 )) -eq 0 ] && cp $f frame_$(printf %05d $k).dat
+        [ $k -lt $(( n + m - 2 )) ] && rm -f $f
+    done
+    rm -f restart_$(printf %05d $(( n - 1 ))).dat restart_$(printf %05d $(( n - 2 ))).dat
+    echo "$(date +%T) steps $n..$(( n + m - 1 )) done, chamber $p Pa" >> progress.txt
+    n=$(( n + m ))
+done
+rm -f keep1.dat keep2.dat

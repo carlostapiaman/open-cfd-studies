@@ -1,0 +1,12 @@
+# everything a run writes; only the inputs are kept
+cases/**/mesh.su2
+**/mesh.su2
+*.dat
+*.vtu
+*.csv
+log.*
+run.cfg
+progress.txt
+surface*
+frames/
+__pycache__/

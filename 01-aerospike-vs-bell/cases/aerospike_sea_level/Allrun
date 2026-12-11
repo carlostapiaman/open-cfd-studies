@@ -1,0 +1,22 @@
+#!/bin/bash
+# Aerospike, engine running at sea level, steady. From still air: the chamber pressure is raised in steps (first order),
+# then second order.   Usage: ./Allrun [iterations of the last stage, default 6000]
+cd "$(dirname "$0")" && source ../../common.sh && mesh aerospike
+LAST=${1:-6000}
+rm -f solution_in.dat restart*.dat stage_*.dat stage_*.csv history.csv log.SU2 flow*.vtu vol_solution.vtu surface*
+stage() {   # name, chamber pressure [Pa], second order YES/NO, iterations
+    local restart=NO
+    if [ -f restart.dat ]; then mv restart.dat solution_in.dat; restart=YES; fi
+    sed -e "s/^RESTART_SOL= [A-Z]*/RESTART_SOL= $restart/" -e "s/^MUSCL_FLOW= [A-Z]*/MUSCL_FLOW= $3/" -e "s/^ITER= [0-9]*/ITER= $4/" \
+        -e "s/chamber_inlet, 293.15, [0-9.]*,/chamber_inlet, 293.15, $2,/" case.cfg > run.cfg
+    echo "stage $1: chamber $2 Pa, second order $3, $4 iterations, restart $restart"
+    rm -f history.csv
+    "$SU2" -t "$(nproc)" run.cfg > log.SU2 2>&1 || { echo "stage $1 FAILED"; return 1; }
+    cp restart.dat "stage_$1.dat"; cp history.csv "stage_$1.csv"
+}
+n=0
+for p in 120000 240000 480000; do
+    n=$((n + 1)); stage "${n}_first_order_${p}Pa" $p NO 600 || exit 1
+done
+stage 4_first_order_settle 480000 NO 1500 || exit 1
+stage 5_second_order 480000 YES "$LAST" || exit 1

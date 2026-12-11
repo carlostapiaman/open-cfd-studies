@@ -1,0 +1,29 @@
+#!/bin/bash
+# Aerospike climb: one steady result at each of 8 heights, 2 km to 15.8 km (the nozzle's design pressure, 0.1067 bar).
+# Needs ../aerospike_sea_level run first: its result is the start, and the sea-level point of the climb.
+# Each height starts from the one below, with the air scaled to the new pressure: first order for a moment, then second.
+# Pressures: ISA standard atmosphere. Air temperature and speed stay as at sea level.   Usage: ./Allrun [iterations per height, default 2500]
+cd "$(dirname "$0")" && source ../../common.sh && mesh aerospike
+START=../aerospike_sea_level/stage_5_second_order.dat
+[ -f $START ] || { echo "run ../aerospike_sea_level first"; exit 1; }
+LAST=${1:-2500}
+rm -f solution_in.dat restart*.dat height_* history.csv log.SU2 flow*.vtu vol_solution.vtu surface* progress.txt
+cp $START height_00.0km.dat
+run() {   # ambient pressure, second order YES/NO, iterations
+    sed -e "s/^RESTART_SOL= [A-Z]*/RESTART_SOL= YES/" -e "s/^MUSCL_FLOW= [A-Z]*/MUSCL_FLOW= $2/" -e "s/^ITER= [0-9]*/ITER= $3/" \
+        -e "s/^FREESTREAM_PRESSURE= .*/FREESTREAM_PRESSURE= $1/" -e "s/freestream_inlet, 101325.0/freestream_inlet, $1/" case.cfg > run.cfg
+    rm -f history.csv
+    "$SU2" -t "$(nproc)" run.cfg > log.SU2 2>&1
+}
+prev=00.0km; pprev=101325
+for hp in 02.0km:79495 04.0km:61640 06.0km:47181 08.0km:35600 10.0km:26436 12.0km:19330 14.0km:14102 15.8km:10670; do
+    h=${hp%%:*}; p=${hp##*:}
+    echo "$(date +%T) height $h, ambient $p Pa"
+    python3 scale_start.py height_$prev.dat solution_in.dat $(awk -v a=$p -v b=$pprev 'BEGIN { printf "%.8f", a / b }') || exit 1
+    run $p NO 300 || { echo "height $h FAILED (first order)"; exit 1; }
+    mv restart.dat solution_in.dat
+    run $p YES "$LAST" || { echo "height $h FAILED (second order)"; exit 1; }
+    cp restart.dat height_$h.dat; cp history.csv height_$h.csv; cp vol_solution.vtu height_$h.vtu
+    echo "$(date +%T) height $h done" >> progress.txt
+    prev=$h; pprev=$p
+done
